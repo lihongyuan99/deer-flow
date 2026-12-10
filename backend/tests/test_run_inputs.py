@@ -434,6 +434,39 @@ async def test_queue_dispatch_stops_on_errors_other_than_confirmed_input_cancell
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("awaiting_human_input,expected", [(False, ["q"]), (True, [])])
+async def test_queue_dispatch_waits_for_an_unanswered_human_input_request(input_store, awaiting_human_input, expected):
+    """#9133: a queued instruction is not the answer to a question the run just asked."""
+    from app.gateway.run_inputs import dispatch_queued_inputs
+
+    inputs = RunInputs(input_store, "run", USER_ID, "worker")
+    await inputs.submit("q", "Format the result as a table", "queue")
+    await input_store.update_status("run", "success")
+    dispatched = []
+
+    async def dispatch_input(*, thread_id, run_id, input_id):
+        await inputs.claim(input_id)
+        dispatched.append(input_id)
+        await inputs.dispatched(input_id, "next-run")
+        return SimpleNamespace(run_id="next-run", status="running")
+
+    async def wait(*, thread_id, run_id, timeout):
+        return SimpleNamespace(run_id=run_id, status="success", stop_reason=None)
+
+    await dispatch_queued_inputs(
+        inputs,
+        agent_runs=SimpleNamespace(dispatch_input=dispatch_input, wait=wait),
+        thread_id="thread",
+        awaiting_human_input=awaiting_human_input,
+    )
+
+    assert dispatched == expected
+    item = (await inputs.read())["items"][0]
+    assert item["status"] == ("pending" if awaiting_human_input else "applied")
+    assert ("run_id" not in item) if awaiting_human_input else item["run_id"] == "next-run"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("input_id,error,detail", [("cancelled", InputCancelled, "This input was cancelled"), ("missing", InputConflict, "Input not found or removed")])
 async def test_dispatch_one_input_preserves_claim_error_without_admitting_run(input_store, monkeypatch, input_id, error, detail):
     from unittest.mock import AsyncMock

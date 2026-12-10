@@ -328,6 +328,13 @@ cleans up abandoned staging directories older than 24 hours.
 Remote sandboxes without thread-data mounts need Python 3 to publish queued
 attachments and reconcile partial transfers.
 
+Queued inputs start their next Run only after the active Run finishes. A Run
+that stops on an unanswered clarification still reports `success`, but its
+queued inputs stay pending instead of starting a Run that would answer the open
+question; retry one through
+`POST /api/threads/{thread_id}/runs/{run_id}/inputs/{input_id}/retry` after
+answering.
+
 #### Create Run
 
 Execute the agent with input.

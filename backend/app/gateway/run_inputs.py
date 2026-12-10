@@ -244,12 +244,19 @@ async def list_thread_inputs(thread_id: str, request: Request):
     return {"items": [items[i] for i in sorted(keep)], "active_run_id": await store.active_input_run(thread_id, user_id=user_id)}
 
 
-async def dispatch_queued_inputs(inputs: RunInputs, *, agent_runs, thread_id: str):
+async def dispatch_queued_inputs(inputs: RunInputs, *, agent_runs, thread_id: str, awaiting_human_input: bool = False):
     """Use normal admission/authorization and its stable idempotency key.
 
     This runs after the previous worker has fully finalized. No second main
     Agent, task queue service or recovery scheduler is introduced.
+
+    A Run that ends on an unanswered clarification still reports ``success``,
+    but its turn did not consume the user's next message. Dispatching a queued
+    instruction then would answer the open question with earlier text, so the
+    queue waits until the user retries it (issue #9133).
     """
+    if awaiting_human_input:
+        return
     row = await inputs.store.get(inputs.run_id, user_id=inputs.user_id)
     if row is None or row["status"] != "success" or row.get("stop_reason"):
         return

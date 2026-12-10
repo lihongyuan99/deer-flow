@@ -3300,7 +3300,12 @@ async def start_run_reporting_reuse(
                 from app.gateway.run_inputs import dispatch_queued_inputs
                 from deerflow.runtime.runs.inputs import RunInputs
 
-                await dispatch_queued_inputs(RunInputs(run_mgr.input_store, record.run_id, record.user_id), agent_runs=execution_context.agent_runs, thread_id=thread_id)
+                await dispatch_queued_inputs(
+                    RunInputs(run_mgr.input_store, record.run_id, record.user_id),
+                    agent_runs=execution_context.agent_runs,
+                    thread_id=thread_id,
+                    awaiting_human_input=record.human_input_request is not None,
+                )
 
         try:
             async with goal_thread_lock(thread_id):
