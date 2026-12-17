@@ -918,8 +918,11 @@ async def langgraph_runtime(app: FastAPI, startup_config: AppConfig) -> AsyncGen
     # sqlite/postgres database, and the gate above already refuses a memory
     # database -- the only JSON-file case -- under any multi-process signal.
     # Warn when a declared multi-instance deployment shares DeerMem's SQLite
-    # retrieval index across instances through the memory volume.
-    _validate_memory_retrieval_index(startup_config)
+    # retrieval index across instances through the memory volume. The check
+    # resolves both paths, and that volume is exactly the network mount the
+    # warning is about, so keep the metadata calls off the serving loop like
+    # the storage probe above.
+    await asyncio.to_thread(_validate_memory_retrieval_index, startup_config)
 
     async with AsyncExitStack() as stack:
         # Lifecycle and system-model hooks can originate on isolated subagent
