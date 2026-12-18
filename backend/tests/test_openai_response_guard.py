@@ -1,17 +1,22 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 from unittest.mock import MagicMock
 
 import httpx
 import pytest
 from langchain_core.messages import HumanMessage, ToolMessage
+from langchain_core.utils.function_calling import convert_to_openai_tool
 
 from deerflow.agents.middlewares.model_length_finish_reason_middleware import ModelLengthFinishReasonMiddleware
+from deerflow.config.app_config import AppConfig
+from deerflow.models.factory import create_chat_model
 from deerflow.models.openai_response import GuardedChatOpenAI
 from deerflow.models.patched_deepseek import PatchedChatDeepSeek
 from deerflow.models.response_errors import STREAM_TRUNCATED_METADATA_KEY, EmptyModelResponseError
+from deerflow.sandbox.tools import read_file_tool, str_replace_tool
 from deerflow.subagents.status_contract import make_subagent_additional_kwargs
 
 
@@ -315,3 +320,141 @@ def test_length_capped_stream_keeps_the_length_notice():
 
     assert "output limit" in replacement.content
     assert runtime.context["stop_reason"] == "model_length_capped"
+
+
+# OpenAI-compatible providers reject root-level schema combinators on tool parameters
+# with HTTP 400 (bytedance/deer-flow#9434); the SDK adds none of them itself.
+_TOP_LEVEL_COMBINATORS = {"oneOf", "anyOf", "allOf", "enum", "const", "not"}
+
+
+def _openai_compatible_config(use: str) -> AppConfig:
+    return AppConfig.model_validate(
+        {
+            "sandbox": {"use": "test"},
+            "models": [
+                {
+                    "name": "openai-compatible-test",
+                    "use": use,
+                    "model": "gpt-5.6-luna",
+                    "api_key": "sk-test-offline",
+                    "max_tokens": 256,
+                }
+            ],
+        }
+    )
+
+
+def _rejecting_tool_schema_handler(requests: list[dict]):
+    def handle_request(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        requests.append(body)
+        for index, tool_def in enumerate(body.get("tools", [])):
+            function = tool_def.get("function", tool_def)
+            schema = function.get("parameters")
+            if isinstance(schema, dict) and not _TOP_LEVEL_COMBINATORS.isdisjoint(schema):
+                return httpx.Response(
+                    400,
+                    json={
+                        "error": {
+                            "message": (f"Invalid schema for function '{function.get('name')}': schema must have type 'object' and not have 'oneOf'/'anyOf'/'allOf'/'enum'/'const'/'not' at the top level."),
+                            "type": "invalid_request_error",
+                            "param": f"tools[{index}].function.parameters",
+                            "code": "invalid_function_parameters",
+                        }
+                    },
+                )
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-str-replace",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "gpt-5.6-luna",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "Edited."},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {"prompt_tokens": 12, "completion_tokens": 2, "total_tokens": 14},
+            },
+        )
+
+    return handle_request
+
+
+@pytest.mark.parametrize(
+    "use",
+    [
+        "deerflow.models.openai_response:GuardedChatOpenAI",
+        "langchain_openai:ChatOpenAI",
+    ],
+    ids=["guarded_chat_openai", "langchain_chat_openai"],
+)
+@pytest.mark.parametrize("mode", ["bound-raw", "bound-openai-dict", "request-openai-dict"])
+def test_openai_compatible_models_strip_top_level_schema_combinators(use, mode):
+    requests: list[dict] = []
+    transport = httpx.MockTransport(_rejecting_tool_schema_handler(requests))
+    http_client = httpx.Client(transport=transport, trust_env=False)
+    http_async_client = httpx.AsyncClient(transport=transport, trust_env=False)
+    caller_tool = dict(convert_to_openai_tool(str_replace_tool))
+    original_caller_tool = copy.deepcopy(caller_tool)
+    assert "oneOf" in original_caller_tool["function"]["parameters"]
+    try:
+        model = create_chat_model(
+            "openai-compatible-test",
+            app_config=_openai_compatible_config(use),
+            attach_tracing=False,
+            base_url="https://provider.invalid/v1",
+            http_client=http_client,
+            http_async_client=http_async_client,
+        )
+        assert isinstance(model, GuardedChatOpenAI)
+        if mode == "bound-raw":
+            caller = model.bind_tools([read_file_tool, str_replace_tool])
+            result = caller.invoke([HumanMessage(content="Edit app.py")])
+        elif mode == "bound-openai-dict":
+            caller = model.bind_tools([read_file_tool, caller_tool])
+            result = caller.invoke([HumanMessage(content="Edit app.py")])
+        else:
+            result = model.invoke(
+                [HumanMessage(content="Edit app.py")],
+                tools=[convert_to_openai_tool(read_file_tool), caller_tool],
+            )
+    finally:
+        http_client.close()
+        asyncio.run(http_async_client.aclose())
+
+    assert result.text == "Edited."
+    assert caller_tool == original_caller_tool
+    assert len(requests) == 1
+    payload = requests[0]
+    tools_by_name = {tool_def["function"]["name"]: tool_def for tool_def in payload["tools"]}
+    schema = tools_by_name["str_replace"]["function"]["parameters"]
+    assert schema["type"] == "object"
+    assert schema["required"] == ["path"]
+    assert schema["additionalProperties"] is False
+    assert set(schema["properties"]) == {"path", "old_str", "new_str", "description", "replace_all", "edits"}
+    assert _TOP_LEVEL_COMBINATORS.isdisjoint(schema)
+    assert "not" in schema["properties"]["new_str"]
+
+
+def test_openai_responses_api_tool_schema_is_sanitized():
+    model = create_chat_model(
+        "openai-compatible-test",
+        app_config=_openai_compatible_config("langchain_openai:ChatOpenAI"),
+        attach_tracing=False,
+        base_url="https://provider.invalid/v1",
+        use_responses_api=True,
+    )
+    assert isinstance(model, GuardedChatOpenAI)
+    payload = model._get_request_payload(
+        [HumanMessage(content="Edit app.py")],
+        tools=[convert_to_openai_tool(str_replace_tool)],
+    )
+    tools_by_name = {tool_def["name"]: tool_def for tool_def in payload["tools"]}
+    schema = tools_by_name["str_replace"]["parameters"]
+    assert schema["type"] == "object"
+    assert schema["required"] == ["path"]
+    assert _TOP_LEVEL_COMBINATORS.isdisjoint(schema)
