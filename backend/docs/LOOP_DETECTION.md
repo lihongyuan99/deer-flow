@@ -106,7 +106,8 @@ The jitter layer covers three stagnation modes on `_JITTER_TRACKED_TOOLS`:
    This heuristic can miss rewordings, especially when the first search
    already contains an ambiguous name. The jitter comparison never edits
    tool arguments. Cycle detection ignores case and retains the ordered words
-   and filters, including modifiers.
+   and filters, including modifiers. A successful file edit resets the cluster,
+   so a verification call after an edit is judged on its own.
 2. **Consecutive identical-error stagnation**: even when a model varies shell
    commands or queries widely (Jaccard below threshold), repeatedly hitting the
    exact same concrete error signature (e.g. `ModuleNotFoundError`, `HTTP_403`)

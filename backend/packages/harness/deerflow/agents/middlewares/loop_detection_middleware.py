@@ -1171,7 +1171,13 @@ class LoopDetectionMiddleware(AgentMiddleware[AgentState]):
             return None, None
         tool_name = current.jitter_feature[0]
 
-        similar_settled = [entry for entry in history[:-1] if entry.matches_jitter(current, self.jitter_similarity_threshold)]
+        recent = history[:-1]
+        last_write_index = max((index for index, entry in enumerate(recent) if entry.written_paths), default=-1)
+        if last_write_index >= 0:
+            # A successful file edit is progress: attempts before it do not
+            # belong to the stagnation cluster (same reset as _check_error_stagnation).
+            recent = recent[last_write_index + 1 :]
+        similar_settled = [entry for entry in recent if entry.matches_jitter(current, self.jitter_similarity_threshold)]
         if len(similar_settled) < 2:
             return None, None
 

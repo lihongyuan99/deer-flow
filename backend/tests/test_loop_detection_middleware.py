@@ -2122,6 +2122,35 @@ class TestStagnationCycleAndJitterDetection:
         warnings = [m.content for msgs in model.seen_messages for m in msgs if isinstance(m, HumanMessage) and m.name == "loop_warning"]
         assert any("argument-jitter" in str(w) and "ModuleNotFoundError" in str(w) for w in warnings)
 
+    def test_jitter_error_cluster_resets_after_an_intervening_file_edit(self):
+        from deerflow.agents.middlewares.tool_error_handling_middleware import ToolErrorHandlingMiddleware
+
+        @as_tool
+        def str_replace(path: str, old_str: str, new_str: str) -> str:
+            """Apply edit."""
+            return f"Updated {path}"
+
+        @as_tool
+        def bash(command: str) -> str:
+            """Run tests."""
+            raise RuntimeError("ModuleNotFoundError: No module named 'missing_pkg'\nExit Code: 2")
+
+        responses = [
+            AIMessage(content="", tool_calls=[{"id": "c1", "name": "bash", "args": {"command": "pytest tests/test_a.py"}}]),
+            AIMessage(content="", tool_calls=[{"id": "c2", "name": "bash", "args": {"command": "pytest tests/test_a.py -q"}}]),
+            AIMessage(content="", tool_calls=[{"id": "e1", "name": "str_replace", "args": {"path": "/w/app.py", "old_str": "a", "new_str": "b"}}]),
+            AIMessage(content="", tool_calls=[{"id": "c3", "name": "bash", "args": {"command": "pytest tests/test_a.py -v"}}]),
+            AIMessage(content="Done."),
+        ]
+        model = _CapturingFakeMessagesListChatModel(responses=responses)
+        mw = LoopDetectionMiddleware()
+        graph = create_agent(model=model, tools=[str_replace, bash], middleware=[ToolErrorHandlingMiddleware(), mw])
+        graph.invoke({"messages": [("user", "Fix app.py")]}, context={"thread_id": "jit-edit-t", "run_id": "jit-edit-r"})
+
+        assert mw.consume_stop_reason("jit-edit-r") is None
+        warnings = [m.content for msgs in model.seen_messages for m in msgs if isinstance(m, HumanMessage) and m.name == "loop_warning"]
+        assert warnings == []
+
     def test_iterative_debug_with_changing_error_class_across_edits_has_zero_false_positives(self):
         from deerflow.agents.middlewares.tool_error_handling_middleware import ToolErrorHandlingMiddleware
 
